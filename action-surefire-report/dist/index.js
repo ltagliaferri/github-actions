@@ -36451,7 +36451,7 @@ function wrappy (fn, cb) {
 const glob = __nccwpck_require__(8090);
 const core = __nccwpck_require__(2186);
 const fs = __nccwpck_require__(7147);
-const { XMLParser } = __nccwpck_require__(4577);
+const { XMLParser, XMLValidator } = __nccwpck_require__(4577);
 
 const xmlParser = new XMLParser({
     // keep element order and mixed content, like a DOM
@@ -36547,7 +36547,14 @@ async function parseFile(file, isFilenameInStackTrace) {
 
     const data = await fs.promises.readFile(file);
 
-    const report = xmlParser.parse(data);
+    // XMLParser is lenient, so check well-formedness first: a truncated or broken report
+    // must fail the step, as it did with libxmljs, rather than produce partial results
+    const xml = data.toString();
+    const validation = XMLValidator.validate(xml);
+    if (validation !== true) {
+        throw new Error(`${file}: ${validation.err.msg} (line ${validation.err.line})`);
+    }
+    const report = xmlParser.parse(xml);
     const testsuites = findAll(report, 'testsuite');
 
     for (const testsuite of testsuites) {

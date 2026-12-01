@@ -1,7 +1,7 @@
 const glob = require('@actions/glob');
 const core = require('@actions/core');
 const fs = require('fs');
-const { XMLParser } = require('fast-xml-parser');
+const { XMLParser, XMLValidator } = require('fast-xml-parser');
 
 const xmlParser = new XMLParser({
     // keep element order and mixed content, like a DOM
@@ -97,7 +97,14 @@ async function parseFile(file, isFilenameInStackTrace) {
 
     const data = await fs.promises.readFile(file);
 
-    const report = xmlParser.parse(data);
+    // XMLParser is lenient, so check well-formedness first: a truncated or broken report
+    // must fail the step, as it did with libxmljs, rather than produce partial results
+    const xml = data.toString();
+    const validation = XMLValidator.validate(xml);
+    if (validation !== true) {
+        throw new Error(`${file}: ${validation.err.msg} (line ${validation.err.line})`);
+    }
+    const report = xmlParser.parse(xml);
     const testsuites = findAll(report, 'testsuite');
 
     for (const testsuite of testsuites) {
