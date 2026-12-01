@@ -1,7 +1,44 @@
 const glob = require('@actions/glob');
 const core = require('@actions/core');
 const fs = require('fs');
-const libxmljs = require("libxmljs");
+const { XMLParser } = require('fast-xml-parser');
+
+const xmlParser = new XMLParser({
+    // keep element order and mixed content, like a DOM
+    preserveOrder: true,
+    ignoreAttributes: false,
+    attributeNamePrefix: '',
+    // keep values as raw strings; entities are decoded below
+    parseTagValue: false,
+    parseAttributeValue: false,
+    trimValues: false,
+    processEntities: false,
+    cdataPropName: '#cdata'
+});
+
+const decodeEntities = value => value.replace(/&(?:#(\d+)|#x([0-9a-fA-F]+)|(lt|gt|amp|quot|apos));/g, (match, dec, hex, named) => {
+    if (named) return { lt: '<', gt: '>', amp: '&', quot: '"', apos: "'" }[named];
+    return String.fromCodePoint(parseInt(dec ?? hex, dec ? 10 : 16));
+});
+
+// helpers for the preserveOrder tree: each node is { <tag>: [children], ':@': { attributes } }
+const tagName = node => Object.keys(node).find(key => key !== ':@');
+const children = node => node[tagName(node)] || [];
+const childrenNamed = (node, names) => children(node).filter(child => names.includes(tagName(child)));
+// as in XML attribute-value normalization, literal tabs and newlines become spaces, escaped ones are kept
+const attribute = (node, name) => {
+    const value = node[':@']?.[name];
+    return value === undefined ? undefined : decodeEntities(value.replace(/\r\n|[\t\n\r]/g, ' '));
+};
+const text = node => {
+    if ('#text' in node) return decodeEntities(String(node['#text']));
+    if ('#cdata' in node) return node['#cdata'].map(child => String(child['#text'])).join('');
+    return children(node).map(text).join('');
+};
+const findAll = (nodes, name) => nodes.flatMap(node => [
+    ...(tagName(node) === name ? [node] : []),
+    ...(Array.isArray(node[tagName(node)]) ? findAll(node[tagName(node)], name) : [])
+]);
 
 const resolveFileAndLine = (file, classname, output, isFilenameInOutput) => {
     // extract filename from classname and remove suffix
@@ -60,33 +97,33 @@ async function parseFile(file, isFilenameInStackTrace) {
 
     const data = await fs.promises.readFile(file);
 
-    const report = libxmljs.parseXml(data + "", {huge: true});
-    const testsuites = report.find('//testsuite');
+    const report = xmlParser.parse(data);
+    const testsuites = findAll(report, 'testsuite');
 
     for (const testsuite of testsuites) {
-        const testcases = testsuite.find('testcase');
+        const testcases = childrenNamed(testsuite, ['testcase']);
         for (const testcase of testcases) {
             count++;
-            skipped += testcase.find('skipped').length;
-            let failures = testcase.find('failure | flakyFailure | error');
+            skipped += childrenNamed(testcase, ['skipped']).length;
+            let failures = childrenNamed(testcase, ['failure', 'flakyFailure', 'error']);
             if (failures.length == 0) {
                 continue;
             }
-            const stackTrace = failures.map(failure => failure.text()).join('').trim();
+            const stackTrace = failures.map(failure => text(failure)).join('').trim();
             const message = (
-                failures.map(failure => failure.getAttribute('message')?.value()).join('') ||
+                failures.map(failure => attribute(failure, 'message')).join('') ||
                 stackTrace.split('\n').slice(0, 2).join('\n')
             ).trim();
 
             const { filename, filenameWithPackage, line } = resolveFileAndLine(
-                testcase.getAttribute('file')?.value() || '',
-                testcase.getAttribute('classname')?.value() || '',
+                attribute(testcase, 'file') || '',
+                attribute(testcase, 'classname') || '',
                 stackTrace,
                 isFilenameInStackTrace
             );
 
             const path = await resolvePath(filenameWithPackage);
-            const title = `${filename}.${testcase.getAttribute('name')?.value()}`;
+            const title = `${filename}.${attribute(testcase, 'name')}`;
             core.info(`${path}:${line} | ${message.replace(/\n/g, ' ')}`);
 
             annotations.push({
